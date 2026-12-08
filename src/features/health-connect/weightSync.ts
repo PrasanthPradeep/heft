@@ -126,16 +126,18 @@ async function flushPending(): Promise<{ written: number; failed: number }> {
 async function refreshCache(): Promise<number> {
   const endTime = new Date().toISOString();
 
-  let records;
-  try {
-    records = await readWeightHistory(ALL_HISTORY_START, endTime);
-  } catch {
-    // Permission revoked mid-flight or an unavailable provider: leave the cache.
-    return 0;
+  if (__DEV__) {
+    console.log('[Health Connect] starting full weight history query');
   }
+  const records = await readWeightHistory(ALL_HISTORY_START, endTime);
 
   // Guard against a provider returning the same record twice.
   const unique = new Map(records.map((record) => [record.externalId, record]));
+  if (__DEV__) {
+    console.log(
+      `[Health Connect] weight query returned ${records.length} records; ${records.length - unique.size} duplicates skipped`
+    );
+  }
 
   const db = await getDatabase();
   await replaceCacheWindow(db, ALL_HISTORY_START, endTime, [
@@ -155,13 +157,7 @@ async function refreshActivity(): Promise<number> {
   const startTime = windowStartIso(now, READ_WINDOW_DAYS);
   const keepFromDay = localDayKey(new Date(startTime));
 
-  let snapshot;
-  try {
-    snapshot = await readActivity(startTime, endTime);
-  } catch {
-    // Permission revoked mid-flight or an unavailable provider: leave the cache.
-    return 0;
-  }
+  const snapshot = await readActivity(startTime, endTime);
 
   const db = await getDatabase();
   await replaceActivitySnapshot(db, keepFromDay, startTime, snapshot);
@@ -221,13 +217,7 @@ async function refreshHydration(): Promise<number> {
   // All accessible history, so Water insights can offer a true all-time log.
   const startTime = ALL_HISTORY_START;
 
-  let records;
-  try {
-    records = await readHydrationHistory(startTime, endTime);
-  } catch {
-    // Permission revoked mid-flight or an unavailable provider: leave the cache.
-    return 0;
-  }
+  const records = await readHydrationHistory(startTime, endTime);
 
   // Guard against a provider returning the same record twice.
   const unique = new Map(records.map((record) => [record.externalId, record]));
@@ -246,7 +236,30 @@ async function refreshHydration(): Promise<number> {
  *   4. mirror the accessible weight, hydration and activity into the cache;
  *   5. record the last successful sync time.
  */
-export async function syncHealthConnect(): Promise<SyncResult> {
+let syncInProgress: Promise<SyncResult> | null = null;
+
+export function syncHealthConnect(): Promise<SyncResult> {
+  if (syncInProgress) return syncInProgress;
+  syncInProgress = runSyncHealthConnect()
+    .catch(async (error) => {
+      if (__DEV__) {
+        console.error('[Health Connect] sync failed', error);
+      }
+      let lastSyncedAt: string | null = null;
+      try {
+        lastSyncedAt = await loadLastSyncedAt();
+      } catch {
+        // The sync is still reported as failed even if the preference is unreadable.
+      }
+      return baseResult('error', 'sync-failed', lastSyncedAt);
+    })
+    .finally(() => {
+      syncInProgress = null;
+    });
+  return syncInProgress;
+}
+
+async function runSyncHealthConnect(): Promise<SyncResult> {
   const preferences = await loadPreferences();
   const lastSyncedAt = await loadLastSyncedAt();
 
@@ -259,7 +272,10 @@ export async function syncHealthConnect(): Promise<SyncResult> {
     return baseResult('skipped', status, lastSyncedAt);
   }
 
-  await initializeHealthConnect();
+  const initialized = await initializeHealthConnect();
+  if (!initialized) {
+    return baseResult('error', 'provider-not-initialized', lastSyncedAt);
+  }
 
   const permissions = await getWeightPermissionState();
   const activityPermissions = await getActivityPermissionState();
@@ -283,12 +299,34 @@ export async function syncHealthConnect(): Promise<SyncResult> {
 
   let imported = 0;
   if (permissions.canRead) {
-    imported = await refreshCache();
+    try {
+      imported = await refreshCache();
+    } catch (error) {
+      if (__DEV__) {
+        console.error('[Health Connect] weight history sync failed', error);
+      }
+      return {
+        ...baseResult('error', 'weight-query-failed', lastSyncedAt),
+        written,
+        failed,
+      };
+    }
   }
 
   let activityDays = 0;
   if (hasActivityAccess(activityPermissions)) {
-    activityDays = await refreshActivity();
+    try {
+      activityDays = await refreshActivity();
+    } catch (error) {
+      if (__DEV__) {
+        console.error('[Health Connect] activity sync failed', error);
+      }
+      return {
+        ...baseResult('error', 'activity-query-failed', lastSyncedAt),
+        written,
+        failed,
+      };
+    }
   }
 
   let waterWritten = 0;
@@ -301,7 +339,22 @@ export async function syncHealthConnect(): Promise<SyncResult> {
 
   let waterImported = 0;
   if (hydrationPermissions.canRead) {
-    waterImported = await refreshHydration();
+    try {
+      waterImported = await refreshHydration();
+    } catch (error) {
+      if (__DEV__) {
+        console.error('[Health Connect] hydration history sync failed', error);
+      }
+      return {
+        ...baseResult('error', 'hydration-query-failed', lastSyncedAt),
+        written,
+        failed,
+        imported,
+        activityDays,
+        waterWritten,
+        waterFailed,
+      };
+    }
   }
 
   const syncedAt = new Date().toISOString();

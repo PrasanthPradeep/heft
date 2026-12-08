@@ -14,6 +14,15 @@ export type ImportedWeight = {
   note: string | null;
 };
 
+export type GoogleFitTakeoutWeight = {
+  id: string;
+  weightKg: number;
+  measuredAt: string;
+};
+
+const HEFT_GOOGLE_FIT_WEIGHT_SOURCE =
+  'raw:com.google.weight:com.heft.app:health_platform';
+
 const CSV_HEADER = 'measuredAt,weightKg,note,source';
 
 function escapeCsv(value: string): string {
@@ -204,4 +213,89 @@ export function parseImport(text: string, format: ExportFormat): ImportedWeight[
 export function detectFormat(text: string): ExportFormat {
   const trimmed = text.trimStart();
   return trimmed.startsWith('[') || trimmed.startsWith('{') ? 'json' : 'csv';
+}
+
+/**
+ * Parses only Heft's raw Google Fit Takeout weight source. Derived merged data
+ * is deliberately rejected to avoid importing the same readings twice.
+ */
+export function googleFitTakeoutToWeights(
+  json: string
+): GoogleFitTakeoutWeight[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(json);
+  } catch {
+    throw new Error('That is not valid JSON.');
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Expected a Google Fit Takeout weight source.');
+  }
+
+  const document = parsed as Record<string, unknown>;
+  if (document['Data Source'] !== HEFT_GOOGLE_FIT_WEIGHT_SOURCE) {
+    throw new Error(
+      'Choose the raw Heft weight file, not the merged Google Fit weight file.'
+    );
+  }
+  if (!Array.isArray(document['Data Points'])) {
+    throw new Error('The Takeout weight file has no Data Points array.');
+  }
+
+  const weights: GoogleFitTakeoutWeight[] = [];
+  for (const [index, rawPoint] of document['Data Points'].entries()) {
+    if (!rawPoint || typeof rawPoint !== 'object' || Array.isArray(rawPoint)) {
+      throw new Error(`Takeout weight record ${index + 1} is malformed.`);
+    }
+
+    const point = rawPoint as Record<string, unknown>;
+    const fitValue = point.fitValue;
+    const firstValue =
+      Array.isArray(fitValue) && fitValue[0] && typeof fitValue[0] === 'object'
+        ? (fitValue[0] as Record<string, unknown>).value
+        : null;
+    const rawKg =
+      firstValue && typeof firstValue === 'object'
+        ? (firstValue as Record<string, unknown>).fpVal
+        : null;
+    const rawNanos = point.startTimeNanos;
+    const nanos =
+      typeof rawNanos === 'number' || typeof rawNanos === 'string'
+        ? Number(rawNanos)
+        : NaN;
+    const measuredAtMs = Math.round(nanos / 1_000_000);
+
+    if (typeof rawKg !== 'number' || !Number.isFinite(rawKg)) {
+      throw new Error(`Takeout weight record ${index + 1} has no valid weight.`);
+    }
+    if (
+      !Number.isFinite(nanos) ||
+      !Number.isFinite(measuredAtMs) ||
+      Number.isNaN(new Date(measuredAtMs).getTime())
+    ) {
+      throw new Error(`Takeout weight record ${index + 1} has no valid date.`);
+    }
+
+    const weightKg = normalizeTakeoutWeight(rawKg, index);
+    const measuredAt = new Date(measuredAtMs).toISOString();
+    weights.push({
+      id: `fit-takeout-${measuredAtMs}-${Math.round(weightKg * 1000)}-${index}`,
+      weightKg,
+      measuredAt,
+    });
+  }
+
+  if (weights.length === 0) {
+    throw new Error('The Heft Takeout file contains no weight records.');
+  }
+
+  return weights;
+}
+
+function normalizeTakeoutWeight(value: number, index: number): number {
+  if (value < MIN_WEIGHT_KG || value > MAX_WEIGHT_KG) {
+    throw new Error(`Takeout weight record ${index + 1} is out of range.`);
+  }
+  return Math.round(value * 1000) / 1000;
 }

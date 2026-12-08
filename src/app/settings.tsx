@@ -2,6 +2,7 @@ import DateTimePicker, {
   type DateTimePickerEvent,
 } from '@react-native-community/datetimepicker';
 import Constants from 'expo-constants';
+import { File } from 'expo-file-system';
 import { useFocusEffect } from 'expo-router';
 import React, { useCallback, useState } from 'react';
 import {
@@ -28,8 +29,15 @@ import {
   detectFormat,
   entriesToCsv,
   entriesToJson,
+  googleFitTakeoutToWeights,
   parseImport,
+  type GoogleFitTakeoutWeight,
 } from '@/features/export/exportService';
+import {
+  importGoogleFitTakeoutWeights,
+  previewGoogleFitTakeoutImport,
+  type GoogleFitTakeoutImportPreview,
+} from '@/features/health-connect/googleFitTakeoutImport';
 import { syncHealthConnect } from '@/features/health-connect/weightSync';
 import {
   NO_HEALTH_ACCESS,
@@ -106,6 +114,12 @@ export default function SettingsScreen() {
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [importText, setImportText] = useState('');
+  const [takeoutRecords, setTakeoutRecords] = useState<
+    GoogleFitTakeoutWeight[] | null
+  >(null);
+  const [takeoutPreview, setTakeoutPreview] =
+    useState<GoogleFitTakeoutImportPreview | null>(null);
+  const [takeoutFileName, setTakeoutFileName] = useState<string | null>(null);
   const [activePicker, setActivePicker] = useState<PickerTarget | null>(null);
   const [reminderPermission, setReminderPermission] =
     useState<ReminderPermission>('undetermined');
@@ -196,6 +210,11 @@ export default function SettingsScreen() {
       await load();
       if (result.status === 'skipped') {
         Alert.alert('Nothing to sync', 'Health Connect is not ready right now.');
+      } else if (result.status === 'error') {
+        Alert.alert(
+          'Sync failed',
+          'Health Connect or the local cache could not complete the sync. Heft did not record a successful sync.'
+        );
       } else if (result.failed > 0 || result.waterFailed > 0) {
         Alert.alert(
           'Partly synced',
@@ -311,6 +330,83 @@ export default function SettingsScreen() {
     } finally {
       setBusy(false);
     }
+  }
+
+  async function pickGoogleFitTakeoutFile() {
+    setBusy(true);
+    setTakeoutRecords(null);
+    setTakeoutPreview(null);
+    setTakeoutFileName(null);
+    try {
+      const selection = await File.pickFileAsync({
+        mimeTypes: ['application/json', 'text/json'],
+      });
+      if (selection.canceled) return;
+
+      const text = await selection.result.text();
+      const records = googleFitTakeoutToWeights(text);
+      const preview = await previewGoogleFitTakeoutImport(records);
+      setTakeoutRecords(records);
+      setTakeoutPreview(preview);
+      setTakeoutFileName(selection.result.name);
+    } catch (error) {
+      Alert.alert(
+        'Could not preview import',
+        error instanceof Error ? error.message : 'Check the selected file.'
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function confirmGoogleFitTakeoutImport() {
+    if (!takeoutRecords || !takeoutPreview) return;
+    if (takeoutPreview.records.length === 0) {
+      Alert.alert(
+        'Nothing new to import',
+        `${takeoutPreview.duplicateCount} matching record${takeoutPreview.duplicateCount === 1 ? '' : 's'} already exist in Health Connect.`
+      );
+      return;
+    }
+
+    Alert.alert(
+      'Write records to Health Connect?',
+      `This will create ${takeoutPreview.records.length} new Heft weight record${takeoutPreview.records.length === 1 ? '' : 's'}. ${takeoutPreview.duplicateCount} duplicate${takeoutPreview.duplicateCount === 1 ? '' : 's'} will be skipped. Existing records will not be changed or deleted.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Import',
+          onPress: () => {
+            setBusy(true);
+            importGoogleFitTakeoutWeights(takeoutRecords)
+              .then((result) => {
+                setTakeoutRecords(null);
+                setTakeoutPreview(null);
+                setTakeoutFileName(null);
+                load().catch(() => {
+                  // Imported records remain in Health Connect if refreshing the screen fails.
+                });
+                Alert.alert(
+                  'Import complete',
+                  `${result.imported} added; ${result.skippedAsDuplicates} duplicate${result.skippedAsDuplicates === 1 ? '' : 's'} skipped.`
+                );
+              })
+              .catch((error: unknown) => {
+                Alert.alert(
+                  'Import stopped',
+                  error instanceof Error
+                    ? error.message
+                    : 'Health Connect could not complete the import.'
+                );
+                load().catch(() => {
+                  // Keep the import error visible if refreshing the screen fails.
+                });
+              })
+              .finally(() => setBusy(false));
+          },
+        },
+      ]
+    );
   }
 
   function confirmClear() {
@@ -795,10 +891,41 @@ export default function SettingsScreen() {
         <Label>Import</Label>
         <Card style={styles.stack}>
           {isHealthConnect ? (
-            <Text style={styles.cardText}>
-              Import is only available in local storage mode, so Health Connect
-              records are never duplicated.
-            </Text>
+            <>
+              <Description>
+                Select the raw Heft weight JSON from Google Takeout. Merged Fit
+                files are rejected. Heft previews matching records before any
+                Health Connect write, and you must confirm the import.
+              </Description>
+              <Button
+                label={busy ? 'Reading file…' : 'Choose Takeout JSON'}
+                variant="secondary"
+                onPress={pickGoogleFitTakeoutFile}
+                loading={busy}
+                disabled={busy}
+              />
+              {takeoutPreview ? (
+                <View style={styles.stack}>
+                  <Text style={styles.cardText}>
+                    {takeoutFileName ?? 'Google Fit Takeout'}: {takeoutRecords?.length ?? 0} valid records
+                  </Text>
+                  <Text style={styles.cardText}>
+                    {takeoutPreview.records.length} new; {takeoutPreview.duplicateCount} duplicate
+                    {takeoutPreview.duplicateCount === 1 ? '' : 's'} will be skipped.
+                  </Text>
+                  {takeoutRecords?.map((record) => (
+                    <Text key={record.id} style={styles.cardText}>
+                      {formatDateTime(record.measuredAt)} · {record.weightKg.toFixed(3)} kg
+                    </Text>
+                  ))}
+                  <Button
+                    label={`Import ${takeoutPreview.records.length} new record${takeoutPreview.records.length === 1 ? '' : 's'}`}
+                    onPress={confirmGoogleFitTakeoutImport}
+                    disabled={busy || takeoutPreview.records.length === 0}
+                  />
+                </View>
+              ) : null}
+            </>
           ) : (
             <>
               <Description>
