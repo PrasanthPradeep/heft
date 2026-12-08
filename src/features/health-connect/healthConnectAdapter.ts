@@ -30,8 +30,8 @@ export type WriteWeightInput = {
   measuredAt: string;
 };
 
-const MAX_PAGES = 50;
 const PAGE_SIZE = 1000;
+export const HEFT_PACKAGE_NAME = 'com.heft.app';
 
 /**
  * Every record operation needs an initialised client. Callers already treat a
@@ -85,8 +85,9 @@ export async function readWeightHistory(
 
   const results: HealthConnectWeight[] = [];
   let pageToken: string | undefined;
+  const seenTokens = new Set<string>();
 
-  for (let page = 0; page < MAX_PAGES; page += 1) {
+  for (let page = 1; ; page += 1) {
     const response = await readRecords('Weight', {
       timeRangeFilter: { operator: 'between', startTime, endTime },
       ascendingOrder: false,
@@ -95,24 +96,45 @@ export async function readWeightHistory(
     });
 
     for (const record of response.records) {
-      const externalId = record.metadata?.id;
       const weightKg = record.weight?.inKilograms;
-
-      if (!externalId || !Number.isFinite(weightKg) || weightKg <= 0) continue;
+      if (!Number.isFinite(weightKg) || weightKg <= 0) continue;
       if (!Number.isFinite(Date.parse(record.time))) continue;
+
+      const measuredAt = new Date(record.time).toISOString();
+      const sourcePackage = record.metadata?.dataOrigin ?? null;
+      const rawClientRecordId = record.metadata?.clientRecordId ?? null;
+      const belongsToHeft =
+        rawClientRecordId !== null &&
+        (sourcePackage === null || sourcePackage === HEFT_PACKAGE_NAME);
+      const externalId =
+        record.metadata?.id ??
+        rawClientRecordId ??
+        `weight:${sourcePackage ?? 'unknown'}:${measuredAt}:${weightKg}`;
 
       results.push({
         externalId,
-        clientRecordId: record.metadata?.clientRecordId ?? null,
+        clientRecordId: belongsToHeft ? rawClientRecordId : null,
         weightKg,
-        measuredAt: new Date(record.time).toISOString(),
-        sourcePackage: record.metadata?.dataOrigin ?? null,
+        measuredAt,
+        sourcePackage,
         recordingMethod: record.metadata?.recordingMethod ?? null,
       });
     }
 
     pageToken = response.pageToken || undefined;
     if (!pageToken) break;
+    if (seenTokens.has(pageToken)) {
+      throw new Error('Health Connect returned a repeated weight pagination token.');
+    }
+    seenTokens.add(pageToken);
+
+    if (__DEV__) {
+      console.log(`[Health Connect] weight page ${page} complete`);
+    }
+  }
+
+  if (__DEV__) {
+    console.log(`[Health Connect] weight query retrieved ${results.length} records`);
   }
 
   return results;

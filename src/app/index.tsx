@@ -116,6 +116,11 @@ export default function HomeScreen() {
           (result.reason && messages[result.reason]) ??
             'Health Connect is not ready right now.'
         );
+      } else if (result.status === 'error') {
+        Alert.alert(
+          'Sync failed',
+          'Health Connect or the local cache could not complete the sync. Heft did not record a successful sync.'
+        );
       } else if (result.failed > 0 || result.waterFailed > 0) {
         Alert.alert(
           'Partly synced',
