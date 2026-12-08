@@ -2,7 +2,7 @@
   "expo": {
     "name": "Heft",
     "slug": "heft",
-    "version": "1.5.0",
+    "version": "1.5.1",
     "runtimeVersion": {
       "policy": "appVersion"
     },
@@ -20,6 +20,7 @@
     },
     "android": {
       "package": "com.heft.app",
+      "versionCode": 7,
       "adaptiveIcon": {
         "backgroundColor": "#067D52",
         "foregroundImage": "./assets/images/android-icon-foreground.png",

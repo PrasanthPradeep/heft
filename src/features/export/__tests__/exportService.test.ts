@@ -5,6 +5,7 @@ import {
   detectFormat,
   entriesToCsv,
   entriesToJson,
+  googleFitTakeoutToWeights,
   jsonToEntries,
   parseCsv,
 } from '../exportService';
@@ -120,5 +121,62 @@ describe('detectFormat', () => {
     expect(detectFormat('[{"weightKg":80}]')).toBe('json');
     expect(detectFormat('{"entries":[]}')).toBe('json');
     expect(detectFormat('measuredAt,weightKg')).toBe('csv');
+  });
+});
+
+describe('googleFitTakeoutToWeights', () => {
+  const record = (weightKg: number, time: string) => ({
+    fitValue: [{ value: { fpVal: weightKg } }],
+    startTimeNanos: String(Date.parse(time) * 1_000_000),
+    endTimeNanos: String(Date.parse(time) * 1_000_000),
+    dataTypeName: 'com.google.weight',
+  });
+
+  it('parses only the raw Heft weight source and preserves dates and kg values', () => {
+    const parsed = googleFitTakeoutToWeights(
+      JSON.stringify({
+        'Data Source': 'raw:com.google.weight:com.heft.app:health_platform',
+        'Data Points': [
+          record(52.35, '2026-10-19T20:14:08.146Z'),
+          record(53.2, '2026-11-29T07:37:44.051Z'),
+        ],
+      })
+    );
+
+    expect(parsed).toHaveLength(2);
+    expect(parsed[0]).toEqual({
+      id: `fit-takeout-${Date.parse('2026-10-19T20:14:08.146Z')}-52350-0`,
+      weightKg: 52.35,
+      measuredAt: '2026-10-19T20:14:08.146Z',
+    });
+    expect(parsed[1].measuredAt).toBe('2026-11-29T07:37:44.051Z');
+  });
+
+  it('rejects derived merged Fit data rather than risking duplicate imports', () => {
+    expect(() =>
+      googleFitTakeoutToWeights(
+        JSON.stringify({
+          'Data Source': 'derived:com.google.weight:com.google.android.gms:merge_weight',
+          'Data Points': [record(53.2, '2026-11-29T07:37:44.051Z')],
+        })
+      )
+    ).toThrow(/raw Heft weight file/i);
+  });
+
+  it('rejects malformed or out-of-range records instead of silently dropping them', () => {
+    const source = 'raw:com.google.weight:com.heft.app:health_platform';
+    expect(() =>
+      googleFitTakeoutToWeights(
+        JSON.stringify({ 'Data Source': source, 'Data Points': [{}] })
+      )
+    ).toThrow(/no valid weight/i);
+    expect(() =>
+      googleFitTakeoutToWeights(
+        JSON.stringify({
+          'Data Source': source,
+          'Data Points': [record(600, '2026-11-29T07:37:44.051Z')],
+        })
+      )
+    ).toThrow(/out of range/i);
   });
 });

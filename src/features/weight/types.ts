@@ -70,14 +70,17 @@ export function rowToLocalEntry(row: WeightEntryRow): WeightEntry {
 }
 
 export function rowToCachedEntry(row: WeightCacheRow): WeightEntry {
+  const owned =
+    row.client_record_id !== null &&
+    (row.source_package === null || row.source_package === 'com.heft.app');
   return {
     id: row.client_record_id ?? row.external_id,
     weightKg: row.weight_kg,
     measuredAt: row.measured_at,
     note: null,
-    source: row.client_record_id ? 'manual' : 'health-connect',
+    source: owned ? 'manual' : 'health-connect',
     externalId: row.external_id,
-    owned: row.client_record_id !== null,
+    owned,
     pending: false,
   };
 }
